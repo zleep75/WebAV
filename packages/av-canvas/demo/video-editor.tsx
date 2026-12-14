@@ -1,512 +1,644 @@
 import {
-  AudioClip,
-  ImgClip,
-  MP4Clip,
-  VisibleSprite,
-  renderTxt2ImgBitmap,
-} from '@webav/av-cliper';
-import {
   Timeline,
-  TimelineAction,
   TimelineRow,
   TimelineState,
 } from '@xzdarcy/react-timeline-editor';
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AVCanvas } from '../src';
+import { Icon, Inspector, LibraryFilter, MediaLibrary } from './editor-panels';
+import {
+  recordCanvasMP4,
+  usesNativeMP4Export,
+  verifyVideoBlob,
+} from './editor-safari-export';
+import {
+  EditorSession,
+  EditorSnapshot,
+  MediaKind,
+  downloadURL,
+  exportWriter,
+  kindNames,
+  timecode,
+  trackKinds,
+} from './editor-session';
 import './video-editor.css';
 
-type TLActionWithName = TimelineAction & { name: string };
-
-const TimelineEditor = ({
-  timelineData: tlData,
-  onPreviewTime,
-  onOffsetChange,
-  onDurationChange,
-  onDeleteAction,
-  timelineState,
-  onSplitAction,
-}: {
-  timelineData: TimelineRow[];
-  timelineState: React.MutableRefObject<TimelineState | undefined>;
-  onPreviewTime: (time: number) => void;
-  onOffsetChange: (action: TimelineAction) => void;
-  onDurationChange: (args: {
-    action: TimelineAction;
-    start: number;
-    end: number;
-  }) => void;
-  onDeleteAction: (action: TimelineAction) => void;
-  onSplitAction: (action: TLActionWithName) => void;
-}) => {
-  const [scale, setScale] = useState(10);
-  const [activeAction, setActiveAction] = useState<TLActionWithName | null>(
-    null,
-  );
-  return (
-    <div className="">
-      <div>
-        <span className="ml-[10px]">缩放：</span>
-        <button
-          onClick={() => setScale(scale + 5)}
-          className="border rounded-full"
-        >
-          -
-        </button>
-        <button
-          onClick={() => setScale(scale - 5 > 1 ? scale - 5 : 1)}
-          className="border rounded-full"
-        >
-          +
-        </button>
-        <span className="mx-[10px]">|</span>
-        <button
-          disabled={activeAction == null}
-          className="mx-[10px]"
-          onClick={() => {
-            if (activeAction == null) return;
-            onDeleteAction(activeAction);
-          }}
-        >
-          删除
-        </button>
-        <button
-          disabled={activeAction == null}
-          className="mx-[10px]"
-          onClick={() => {
-            if (activeAction == null) return;
-            onSplitAction(activeAction);
-          }}
-        >
-          分割
-        </button>
-      </div>
-      <Timeline
-        ref={(v) => {
-          if (v == null) return;
-          timelineState.current = v;
-        }}
-        onChange={() => {}}
-        style={{ width: '100%', height: '200px' }}
-        scale={scale}
-        editorData={tlData}
-        effects={{}}
-        scaleSplitCount={5}
-        onClickTimeArea={(time) => {
-          onPreviewTime(time);
-          return true;
-        }}
-        onCursorDragEnd={(time) => {
-          onPreviewTime(time);
-        }}
-        onActionResizing={({ dir, action, start, end }) => {
-          if (dir === 'left') return false;
-          return onDurationChange({ action, start, end });
-        }}
-        onActionMoveEnd={({ action }) => {
-          onOffsetChange(action);
-        }}
-        onClickAction={(_, { action }) => {
-          // @ts-expect-error
-          setActiveAction(action);
-        }}
-        // @ts-expect-error
-        getActionRender={(action: TLActionWithName) => {
-          const baseStyle =
-            'h-full justify-center items-center flex text-white';
-          if (action.id === activeAction?.id) {
-            return (
-              <div
-                className={`${baseStyle} border border-red-300 border-solid box-border`}
-              >
-                {action.name}
-              </div>
-            );
-          }
-          return <div className={baseStyle}>{action.name}</div>;
-        }}
-        autoScroll
-      />
-    </div>
-  );
-};
-
-const actionSpriteMap = new WeakMap<TimelineAction, VisibleSprite>();
-
 function App() {
-  const [avCvs, setAVCvs] = useState<AVCanvas | null>(null);
-  const tlState = useRef<TimelineState>();
-
+  const canvasElement = useRef<HTMLDivElement>(null);
+  const previewElement = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const timeline = useRef<TimelineState | null>(null);
+  const session = useRef<EditorSession | null>(null);
+  const abortExport = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+  const [snapshot, setSnapshot] = useState<EditorSnapshot>({
+    items: [],
+    selectedId: null,
+  });
+  const [ready, setReady] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [clipSource, setClipSource] = useState('remote');
-
-  const [cvsWrapEl, setCvsWrapEl] = useState<HTMLDivElement | null>(null);
-  const [tlData, setTLData] = useState<TimelineRow[]>([
-    { id: '1-video', actions: [] },
-    { id: '2-audio', actions: [] },
-    { id: '3-img', actions: [] },
-    { id: '4-text', actions: [] },
-  ]);
+  const [time, setTime] = useState(0);
+  const [filter, setFilter] = useState<LibraryFilter>('all');
+  const [scale, setScale] = useState(2);
+  const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
   const [capture, setCapture] = useState<string | null>(null);
+  const [help, setHelp] = useState(false);
+  const { items, selectedId } = snapshot;
+  const selected = items.find((item) => item.id === selectedId);
+  const duration = Math.max(
+    0,
+    ...items.map(
+      ({ sprite }) => (sprite.time.offset + sprite.time.duration) / 1e6,
+    ),
+  );
+  const locked = !ready || busy || exporting;
+  const nativeExport = usesNativeMP4Export();
 
   useEffect(() => {
-    if (cvsWrapEl == null) return;
-    avCvs?.destroy();
-    const cvs = new AVCanvas(cvsWrapEl, {
-      bgColor: '#000',
-      width: 1280,
-      height: 720,
-    });
-    setAVCvs(cvs);
-    cvs.on('timeupdate', (time) => {
-      if (tlState.current == null) return;
-      tlState.current.setTime(time / 1e6);
-    });
-    cvs.on('playing', () => {
-      setPlaying(true);
-    });
-    cvs.on('paused', () => {
-      setPlaying(false);
-    });
-    cvs.on('activeSpriteChange', (s: VisibleSprite | null) => {
-      console.log('activeSpriteChange:', s);
-    });
-
-    // (async () => {
-    //   console.log(44444444);
-    //   const spr = new VisibleSprite(
-    //     new ImgClip(
-    //       await renderTxt2ImgBitmap('示例文字', 'font-size: 80px; color: red;'),
-    //     ),
-    //   );
-    //   await cvs.addSprite(spr);
-    //   addSprite2Track('4-text', spr, '文字');
-    // })();
-
-    // 模拟添加 60个素材，验证内存占用
-    // (async () => {
-    //   const f = file('/test-1.mp4');
-    //   await write(f, (await fetch('./video/incorrect-frame-type.mp4')).body!);
-    //   for (let i = 0; i < 60; i++) {
-    //     const spr = new VisibleSprite(new MP4Clip(f));
-    //     await spr.ready;
-    //     await cvs.addSprite(spr);
-    //     addSprite2Track('1-video', spr, '视频');
-    //   }
-    // })();
-
-    return () => {
-      cvs.destroy();
-    };
-  }, [cvsWrapEl]);
-
-  function addSprite2Track(
-    trackId: string,
-    spr: VisibleSprite,
-    name = '',
-    autoSetStartTime = true,
-  ) {
-    const track = tlData.find(({ id }) => id === trackId);
-    if (track == null) return null;
-
-    const start =
-      autoSetStartTime && spr.time.offset === 0
-        ? Math.max(...track.actions.map((a) => a.end), 0) * 1e6
-        : spr.time.offset;
-
-    spr.time.offset = start;
-    // image
-    if (spr.time.duration === Infinity) {
-      spr.time.duration = 10e6;
+    if (!canvasElement.current) return;
+    try {
+      const canvas = new AVCanvas(canvasElement.current, {
+        bgColor: '#000000',
+        width: 1280,
+        height: 720,
+      });
+      const editor = new EditorSession(canvas, setSnapshot);
+      session.current = editor;
+      canvas.on('timeupdate', (microseconds) => {
+        editor.time = microseconds / 1e6;
+        setTime(editor.time);
+        timeline.current?.setTime(editor.time);
+      });
+      canvas.on('playing', () => setPlaying(true));
+      canvas.on('paused', () => setPlaying(false));
+      setReady(true);
+      return () => {
+        abortExport.current?.abort();
+        editor.dispose();
+        session.current = null;
+      };
+    } catch (reason) {
+      setError(
+        `编辑器初始化失败：${reason instanceof Error ? reason.message : String(reason)}。请使用 localhost 或 HTTPS 地址。`,
+      );
+      return;
     }
+  }, []);
 
-    const action = {
-      id: Math.random().toString(),
-      start: start / 1e6,
-      end: (spr.time.offset + spr.time.duration) / 1e6,
-      effectId: '',
-      name,
-    };
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
-    actionSpriteMap.set(action, spr);
-
-    track.actions.push(action);
-    setTLData(
-      tlData
-        .filter((it) => it !== track)
-        .concat({ ...track })
-        .sort((a, b) => a.id.charCodeAt(0) - b.id.charCodeAt(0)),
-    );
-    return action;
+  function report(reason: unknown) {
+    if (reason instanceof DOMException && reason.name === 'AbortError') return;
+    setError(reason instanceof Error ? reason.message : String(reason));
   }
 
+  async function run(operation: (editor: EditorSession) => Promise<unknown>) {
+    const editor = session.current;
+    if (!editor || busyRef.current || abortExport.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError('');
+    editor.canvas.pause();
+    try {
+      await operation(editor);
+    } catch (reason) {
+      report(reason);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function seek(seconds: number) {
+    if (locked) return;
+    try {
+      await session.current?.seek(seconds);
+      const next = session.current?.time ?? 0;
+      setTime(next);
+      timeline.current?.setTime(next);
+    } catch (reason) {
+      report(reason);
+    }
+  }
+
+  async function select(id: string) {
+    if (locked) return;
+    try {
+      await session.current?.select(id);
+    } catch (reason) {
+      report(reason);
+    }
+  }
+
+  async function togglePlayback() {
+    if (locked || duration === 0) return;
+    try {
+      const editor = session.current!;
+      if (playing) editor.canvas.pause();
+      else {
+        await editor.flushText();
+        editor.canvas.play({
+          start: (editor.time >= duration - 0.02 ? 0 : editor.time) * 1e6,
+        });
+      }
+    } catch (reason) {
+      report(reason);
+    }
+  }
+
+  async function exportVideo() {
+    const editor = session.current;
+    if (!editor || locked || items.length === 0 || abortExport.current) return;
+    const controller = new AbortController();
+    abortExport.current = controller;
+    setExporting(true);
+    setProgress(0);
+    setError('');
+    editor.canvas.pause();
+    let sink: WritableStream<Uint8Array> | undefined;
+    let combinator:
+      | Awaited<ReturnType<AVCanvas['createCombinator']>>
+      | undefined;
+    const previousTime = editor.time;
+    try {
+      sink = await exportWriter();
+      await editor.flushText();
+      controller.signal.throwIfAborted();
+      if (nativeExport) {
+        const blob = await recordCanvasMP4(
+          editor.canvas,
+          editor.duration,
+          controller.signal,
+          setProgress,
+        );
+        await verifyVideoBlob(blob, controller.signal);
+        await blob.stream().pipeTo(sink, { signal: controller.signal });
+      } else {
+        combinator = await editor.canvas.createCombinator();
+        combinator.on('OutputProgress', (value) =>
+          setProgress(Math.round(value * 100)),
+        );
+        await combinator.output().pipeTo(sink, { signal: controller.signal });
+      }
+      setNotice('视频合成完成，已保存或开始下载');
+    } catch (reason) {
+      if (sink && !sink.locked) await sink.abort().catch(() => {});
+      if (reason instanceof DOMException && reason.name === 'AbortError')
+        setNotice('已取消导出');
+      else
+        setError(
+          `导出视频失败：${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+    } finally {
+      combinator?.destroy();
+      if (nativeExport && session.current === editor)
+        await editor.seek(previousTime).catch(report);
+      abortExport.current = null;
+      setExporting(false);
+    }
+  }
+
+  const rows: TimelineRow[] = trackKinds.map((kind) => ({
+    id: kind,
+    actions: items
+      .filter((item) => item.kind === kind)
+      .map((item) => ({
+        id: item.id,
+        start: item.sprite.time.offset / 1e6,
+        end: (item.sprite.time.offset + item.sprite.time.duration) / 1e6,
+        effectId: kind,
+        movable: !locked,
+        flexible: !locked,
+        minStart: 0,
+      })),
+  }));
+
   return (
-    <div className="canvas-wrap">
-      <div ref={(el) => setCvsWrapEl(el)} className="mb-[10px]"></div>
-      <input
-        type="radio"
-        id="clip-source-remote"
-        name="clip-source"
-        defaultChecked={clipSource === 'remote'}
-        onChange={() => {
-          setClipSource('remote');
-        }}
-      />
-      <label htmlFor="clip-source-remote"> 示例素材</label>
-      <input
-        type="radio"
-        id="clip-source-local"
-        name="clip-source"
-        defaultChecked={clipSource === 'local'}
-        onChange={() => {
-          setClipSource('local');
-        }}
-      />
-      <label htmlFor="clip-source-local"> 本地素材</label>
-      <span className="mx-[10px]">|</span>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          const stream =
-            clipSource === 'local'
-              ? (await loadFile({ 'video/*': ['.mp4', '.mov'] })).stream()
-              : (await fetch('./video/bunny_0.mp4')).body!;
-          const clip = new MP4Clip(stream);
-          const spr = new VisibleSprite(clip);
-          // spr.rect.fixedAspectRatio = true;
-          await avCvs?.addSprite(spr);
-          addSprite2Track('1-video', spr, '视频');
-        }}
-      >
-        + 视频
-      </button>
-
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          const stream =
-            clipSource === 'local'
-              ? (await loadFile({ 'audio/*': ['.mp3', '.m4a'] })).stream()
-              : (await fetch('./audio/16kHz-1chan.mp3')).body!;
-          const spr = new VisibleSprite(new AudioClip(stream));
-          await avCvs?.addSprite(spr);
-          addSprite2Track('2-audio', spr, '音频');
-        }}
-      >
-        + 音频
-      </button>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          const spr = new VisibleSprite(
-            new ImgClip((await fetch('./img/bunny.png')).body!),
-          );
-          await avCvs?.addSprite(spr);
-          // spr.interactable = 'interactive';
-          addSprite2Track('3-img', spr, '图片');
-        }}
-      >
-        + 图片
-      </button>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          const spr = new VisibleSprite(
-            new ImgClip(
-              await renderTxt2ImgBitmap(
-                '示例\n文字',
-                'font-size: 80px; color: red; text-shadow: 1px 1px 5px #00f; font-family: muyaoruanbi;',
-                {
-                  font: {
-                    name: 'muyaoruanbi',
-                    url: './muyaoruanbi.ttf',
-                  },
-                  onCreated: (el: HTMLElement) => {
-                    const bgtxt = el.cloneNode(true) as HTMLElement;
-                    bgtxt.style.cssText = `
-                        position: absolute;
-                        top: 0;
-                        left: 0;
-                        -webkit-text-stroke: 8px #fff;
-                        z-index: -1;
-                        margin: 0;
-                        font-family: muyaoruanbi;
-                      `;
-                    el.appendChild(bgtxt);
-                  },
-                },
-              ),
-            ),
-          );
-          await avCvs?.addSprite(spr);
-          addSprite2Track('4-text', spr, '文字');
-        }}
-      >
-        + 文字
-      </button>
-      <span className="mx-[10px]">|</span>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          if (avCvs == null || tlState.current == null) return;
-          if (playing) {
-            avCvs.pause();
-          } else {
-            avCvs.play({ start: tlState.current.getTime() * 1e6 });
+    <div className="webav-editor">
+      <header className="app-header">
+        <div className="brand">
+          <span className="brand-mark">
+            <i />
+            <i />
+            <i />
+          </span>
+          <h1>网页视频编辑器</h1>
+        </div>
+        <div className="header-tab">视频编辑</div>
+        <div className="header-project">
+          未命名项目<span>1280 × 720</span>
+        </div>
+        <div className="header-actions">
+          <button className="quiet" onClick={() => setHelp(true)}>
+            操作指南
+          </button>
+          <button
+            className="primary export-button"
+            disabled={locked || items.length === 0}
+            onClick={() => void exportVideo()}
+          >
+            <Icon name="download" />
+            导出 MP4
+          </button>
+        </div>
+      </header>
+      <main className="editor-workspace">
+        <nav className="tool-rail" aria-label="素材类型">
+          {(['all', 'video', 'audio', 'image', 'text'] as const).map((kind) => (
+            <button
+              key={kind}
+              className={filter === kind ? 'active' : ''}
+              onClick={() => setFilter(kind)}
+              aria-pressed={filter === kind}
+            >
+              <Icon name={kind === 'all' ? 'layers' : kind} size={19} />
+              <span>{kind === 'all' ? '素材' : kindNames[kind]}</span>
+            </button>
+          ))}
+        </nav>
+        <MediaLibrary
+          items={items}
+          selectedId={selectedId}
+          filter={filter}
+          locked={locked}
+          onSelect={(id) => void select(id)}
+          onImport={() => fileInput.current?.click()}
+          onExample={(kind) => void run((editor) => editor.addExample(kind))}
+          onAddText={() => void run((editor) => editor.addText())}
+        />
+        <section className="preview-panel panel">
+          <div className="preview-heading">
+            <span>时间轴预览</span>
+            <div>
+              <button
+                className="quiet"
+                onClick={() =>
+                  void previewElement.current
+                    ?.requestFullscreen?.()
+                    .catch(report)
+                }
+              >
+                <Icon name="expand" size={13} />
+                适应
+              </button>
+              <span className="aspect-label">16:9</span>
+            </div>
+          </div>
+          <div className="preview-stage" ref={previewElement}>
+            <div
+              className="canvas-surface"
+              ref={canvasElement}
+              onDoubleClick={() => {
+                if (selected?.text)
+                  document
+                    .querySelector<HTMLTextAreaElement>(
+                      '.text-properties textarea',
+                    )
+                    ?.focus();
+              }}
+            />
+            {items.length === 0 && (
+              <div className="preview-empty">
+                <Icon name="video" size={36} />
+                <p>从第一个片段开始</p>
+                <span>导入视频、音频、图片，或添加文字</span>
+              </div>
+            )}
+          </div>
+          <div className="transport">
+            <div className="time-display">
+              <strong>{timecode(time)}</strong>
+              <span>/ {timecode(duration)}</span>
+            </div>
+            <div className="playback-buttons">
+              <button
+                aria-label="回到开头"
+                disabled={locked || !duration}
+                onClick={() => void seek(0)}
+              >
+                <Icon name="start" size={15} />
+              </button>
+              <button
+                className="play-button"
+                aria-label={playing ? '暂停' : '播放'}
+                disabled={locked || !duration}
+                onClick={() => void togglePlayback()}
+              >
+                <Icon name={playing ? 'pause' : 'play'} size={19} />
+              </button>
+              <button
+                aria-label="跳到结尾"
+                disabled={locked || !duration}
+                onClick={() => void seek(Math.max(0, duration - 0.04))}
+              >
+                <Icon name="end" size={15} />
+              </button>
+            </div>
+            <button
+              aria-label="预览截图"
+              title="预览截图"
+              disabled={locked || !items.length}
+              onClick={() => {
+                session.current?.canvas.pause();
+                setCapture(session.current?.canvas.captureImage() ?? null);
+              }}
+            >
+              <Icon name="capture" />
+            </button>
+          </div>
+        </section>
+        <Inspector
+          item={selected}
+          locked={locked}
+          onTextChange={(id, text) => {
+            const editor = session.current;
+            if (!editor) return;
+            editor.canvas.pause();
+            void editor.updateText(id, text).catch(report);
+          }}
+          onTimingChange={(id, start, length) =>
+            session.current?.setTiming(id, start, length)
           }
-        }}
-      >
-        {playing ? '暂停' : '播放'}
-      </button>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          if (avCvs == null) return;
-          (await avCvs.createCombinator())
-            .output()
-            .pipeTo(await createFileWriter('mp4'));
-        }}
-      >
-        导出视频
-      </button>
-      <button
-        className="mx-[10px]"
-        onClick={async () => {
-          if (avCvs == null) return;
-          const b64 = avCvs.captureImage();
-          setCapture(b64);
-        }}
-      >
-        截图
-      </button>
-
-      <p></p>
-      <TimelineEditor
-        timelineData={tlData}
-        timelineState={tlState}
-        onPreviewTime={(time) => {
-          avCvs?.previewFrame(time * 1e6);
-        }}
-        onOffsetChange={(action) => {
-          const spr = actionSpriteMap.get(action);
-          if (spr == null) return;
-          spr.time.offset = action.start * 1e6;
-        }}
-        onDurationChange={({ action, start, end }) => {
-          const spr = actionSpriteMap.get(action);
-          if (spr == null) return false;
-          const duration = (end - start) * 1e6;
-          if (duration > spr.getClip().meta.duration) return false;
-          spr.time.duration = duration;
-          return true;
-        }}
-        onDeleteAction={(action) => {
-          const spr = actionSpriteMap.get(action);
-          if (spr == null) return;
-          avCvs?.removeSprite(spr);
-          actionSpriteMap.delete(action);
-          const track = tlData
-            .map((t) => t.actions)
-            .find((actions) => actions.includes(action));
-          if (track == null) return;
-          track.splice(track.indexOf(action), 1);
-          setTLData([...tlData]);
-        }}
-        onSplitAction={async (action: TLActionWithName) => {
-          const spr = actionSpriteMap.get(action);
-          if (avCvs == null || spr == null || tlState.current == null) return;
-          const newClips = await spr
-            .getClip()
-            .split?.(tlState.current.getTime() * 1e6 - spr.time.offset);
-          if (newClips == null) throw Error('split failed');
-          // 移除原有对象
-          avCvs.removeSprite(spr);
-          actionSpriteMap.delete(action);
-          const track = tlData.find((t) => t.actions.includes(action));
-          if (track == null) return;
-          track.actions.splice(track.actions.indexOf(action), 1);
-          setTLData([...tlData]);
-          // 添加分割后生成的两个新对象
-          const sprsDuration = [
-            tlState.current.getTime() * 1e6 - spr.time.offset,
-            spr.time.duration -
-              (tlState.current.getTime() * 1e6 - spr.time.offset),
-          ];
-          const sprsOffset = [
-            spr.time.offset,
-            spr.time.offset + sprsDuration[0],
-          ];
-          for (let i = 0; i < newClips.length; i++) {
-            const clip = newClips[i];
-            const newSpr = new VisibleSprite(clip);
-            if (clip instanceof ImgClip) {
-              newSpr.time.duration = sprsDuration[i];
+          onRefresh={() => session.current?.publish()}
+        />
+        <section className="timeline-panel panel">
+          <div className="timeline-toolbar">
+            <div className="timeline-tools">
+              <button
+                disabled={locked}
+                onClick={() => fileInput.current?.click()}
+              >
+                <Icon name="plus" size={14} />
+                导入素材
+              </button>
+              <button
+                disabled={locked}
+                onClick={() => void run((editor) => editor.addText())}
+              >
+                <Icon name="text" size={14} />
+                添加文字
+              </button>
+              <span className="toolbar-divider" />
+              <button
+                disabled={locked || !selectedId}
+                onClick={() =>
+                  selectedId && void run((editor) => editor.split(selectedId))
+                }
+              >
+                <Icon name="split" size={14} />
+                分割
+              </button>
+              <button
+                disabled={locked || !selectedId}
+                onClick={() =>
+                  selectedId &&
+                  void run((editor) => editor.duplicate(selectedId))
+                }
+              >
+                <Icon name="copy" size={14} />
+                复制
+              </button>
+              <button
+                disabled={locked || !selectedId}
+                onClick={() => {
+                  if (selectedId) session.current?.remove(selectedId);
+                }}
+              >
+                <Icon name="trash" size={14} />
+                删除
+              </button>
+            </div>
+            <label className="timeline-zoom">
+              缩放
+              <input
+                aria-label="时间轴缩放"
+                type="range"
+                min="1"
+                max="12"
+                value={13 - scale}
+                onChange={(event) => setScale(13 - Number(event.target.value))}
+              />
+            </label>
+          </div>
+          <div className="timeline-content">
+            <div className="track-labels">
+              <div className="track-label-heading">全部轨道</div>
+              {trackKinds.map((kind: MediaKind) => (
+                <div key={kind} className={`track-label kind-${kind}`}>
+                  <Icon name={kind} size={14} />
+                  <span>{kindNames[kind]} 1</span>
+                </div>
+              ))}
+            </div>
+            <div className="timeline-grid">
+              <Timeline
+                ref={timeline}
+                editorData={rows}
+                effects={{}}
+                onChange={() => {}}
+                style={{ width: '100%', height: '100%' }}
+                scale={scale}
+                scaleWidth={100}
+                rowHeight={48}
+                scaleSplitCount={5}
+                autoScroll
+                onClickTimeArea={(seconds) => {
+                  void seek(seconds);
+                  return !locked;
+                }}
+                onCursorDragEnd={(seconds) => void seek(seconds)}
+                onClickAction={(_, { action }) => void select(action.id)}
+                onDoubleClickAction={(_, { action }) => {
+                  void select(action.id).then(() =>
+                    document
+                      .querySelector<HTMLTextAreaElement>(
+                        '.text-properties textarea',
+                      )
+                      ?.focus(),
+                  );
+                }}
+                disableDrag={locked}
+                onActionMoving={({ action, row }) =>
+                  !locked &&
+                  items.find((item) => item.id === action.id)?.kind === row.id
+                }
+                onActionMoveEnd={({ action, start, end }) =>
+                  session.current?.setTiming(action.id, start, end - start)
+                }
+                onActionResizing={({ dir, action, start, end }) => {
+                  if (locked || dir === 'left') return false;
+                  const item = items.find((entry) => entry.id === action.id);
+                  return (
+                    !!item &&
+                    end - start >= 0.1 &&
+                    (end - start) * 1e6 <=
+                      item.sourceDuration / item.sprite.time.playbackRate
+                  );
+                }}
+                onActionResizeEnd={({ action, start, end }) =>
+                  session.current?.setTiming(action.id, start, end - start)
+                }
+                getActionRender={(action) => {
+                  const item = items.find((entry) => entry.id === action.id);
+                  return (
+                    <div
+                      className={`timeline-clip kind-${item?.kind} ${selectedId === action.id ? 'selected' : ''}`}
+                      title={item?.name}
+                    >
+                      <span>
+                        <Icon name={item?.kind ?? 'video'} size={12} />
+                        {item?.name}
+                      </span>
+                      <small>{(action.end - action.start).toFixed(1)}s</small>
+                    </div>
+                  );
+                }}
+              />
+            </div>
+          </div>
+        </section>
+      </main>
+      <input
+        ref={fileInput}
+        hidden
+        type="file"
+        accept="video/mp4,video/quicktime,audio/*,image/*,.mp4,.mov,.m4a"
+        multiple
+        onChange={(event) => {
+          const files = Array.from(event.target.files ?? []);
+          event.target.value = '';
+          void run(async (editor) => {
+            const failures: string[] = [];
+            for (const file of files) {
+              try {
+                await editor.addFile(file);
+              } catch (reason) {
+                failures.push(
+                  reason instanceof Error ? reason.message : String(reason),
+                );
+              }
             }
-            newSpr.time.offset = sprsOffset[i];
-            await avCvs.addSprite(newSpr);
-            addSprite2Track(track.id, newSpr, action.name, false);
-          }
+            if (failures.length) throw Error(failures.join('\n'));
+          });
         }}
-      ></TimelineEditor>
-
+      />
+      {notice && (
+        <div className="notice" role="status">
+          {notice}
+        </div>
+      )}
+      {busy && (
+        <div className="busy-indicator" role="status">
+          正在处理素材…
+        </div>
+      )}
+      {error && (
+        <div className="error-notice" role="alert">
+          <span>{error}</span>
+          <button aria-label="关闭错误提示" onClick={() => setError('')}>
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
+      {exporting && (
+        <div className="modal-backdrop">
+          <section
+            className="dialog export-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="正在导出视频"
+          >
+            <h2>正在导出视频</h2>
+            <p>
+              {nativeExport
+                ? 'Safari 兼容导出会按视频时长录制，请保持页面在前台。完成后将检查文件能否播放。'
+                : '请保持页面打开，完成后会保存 MP4 文件。'}
+            </p>
+            <progress value={progress} max="100" />
+            <div>
+              <span>{progress}%</span>
+              <button onClick={() => abortExport.current?.abort()}>
+                取消导出
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {capture && (
-        <CaptureModal capture={capture} onClose={() => setCapture(null)} />
+        <div className="modal-backdrop">
+          <section
+            className="dialog capture-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="截图预览"
+          >
+            <div className="dialog-heading">
+              <h2>截图预览</h2>
+              <button
+                aria-label="关闭截图预览"
+                onClick={() => setCapture(null)}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+            <img src={capture} alt="当前预览画面的截图" />
+            <button
+              className="primary"
+              onClick={() =>
+                downloadURL(capture, `WebAV-frame-${Date.now()}.png`)
+              }
+            >
+              <Icon name="download" />
+              下载图片
+            </button>
+          </section>
+        </div>
+      )}
+      {help && (
+        <div className="modal-backdrop">
+          <section
+            className="dialog help-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="操作指南"
+          >
+            <div className="dialog-heading">
+              <h2>操作指南</h2>
+              <button aria-label="关闭操作指南" onClick={() => setHelp(false)}>
+                <Icon name="close" />
+              </button>
+            </div>
+            <ol>
+              <li>导入本地素材，或点击示例视频、音频、图片。</li>
+              <li>在预览区拖动、缩放、旋转素材；右侧可输入精确数值。</li>
+              <li>
+                添加文字后，在右侧修改内容、字号与颜色；双击文字可聚焦编辑框。
+              </li>
+              <li>
+                在时间轴拖动片段修改开始时间，拖动右边缘调整时长；将播放头移到片段中间进行分割。
+              </li>
+              <li>
+                预览后点击“导出 MP4”。项目仅保留在当前页面，刷新前请先导出。
+              </li>
+            </ol>
+            <p>
+              建议通过 localhost 或 HTTPS
+              打开。导入格式和导出编码取决于浏览器支持。
+            </p>
+          </section>
+        </div>
       )}
     </div>
   );
 }
 
-// Add this new component after the App component
-function CaptureModal({
-  capture,
-  onClose,
-}: {
-  capture: string;
-  onClose: () => void;
-}) {
-  return (
-    <div className="fixed inset-0 flex items-center justify-center bg-black bg-opacity-50 z-50">
-      <div className="bg-white p-4 rounded-lg relative max-w-[90vw] max-h-[90vh]">
-        <div className="flex justify-between items-center">
-          <h2 className="text-xl font-bold text-black m-0 mb-1 p-0">
-            截图预览
-          </h2>
-          <button
-            className="px-2 py-1 bg-red-500 text-white border-none cursor-pointer rounded hover:bg-red-600"
-            onClick={onClose}
-            title="关闭"
-          >
-            关闭
-          </button>
-        </div>
-        <img
-          src={capture}
-          alt="Captured screenshot"
-          className="max-w-full max-h-[calc(90vh-80px)]"
-        />
-      </div>
-    </div>
-  );
-}
-
-const root = createRoot(document.getElementById('app')!);
-root.render(<App />);
-
-async function createFileWriter(
-  extName: string,
-): Promise<FileSystemWritableFileStream> {
-  const fileHandle = await window.showSaveFilePicker({
-    suggestedName: `WebAV-export-${Date.now()}.${extName}`,
-  });
-  return fileHandle.createWritable();
-}
-
-async function loadFile(
-  // @ts-ignore
-  accept: Record<MIMEType, FileExtension | FileExtension[]>,
-) {
-  const [fileHandle] = await window.showOpenFilePicker({
-    types: [{ accept }],
-  });
-  return (await fileHandle.getFile()) as File;
-}
+createRoot(document.getElementById('app')!).render(<App />);
