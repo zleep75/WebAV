@@ -234,9 +234,7 @@ function App() {
           <h1>网页视频编辑器</h1>
         </div>
         <div className="header-tab">视频编辑</div>
-        <div className="header-project">
-          未命名项目<span>1280 × 720</span>
-        </div>
+        <div className="header-project">未命名项目</div>
         <div className="header-actions">
           <button className="quiet" onClick={() => setHelp(true)}>
             操作指南
@@ -598,7 +596,7 @@ function App() {
               }
             >
               <Icon name="download" />
-              下载图片
+              下载截图
             </button>
           </section>
         </div>
@@ -630,10 +628,6 @@ function App() {
                 预览后点击“导出 MP4”。项目仅保留在当前页面，刷新前请先导出。
               </li>
             </ol>
-            <p>
-              建议通过 localhost 或 HTTPS
-              打开。导入格式和导出编码取决于浏览器支持。
-            </p>
           </section>
         </div>
       )}
